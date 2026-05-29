@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scrape <romdir> -p <platform> -l <launcher> [options]
+
+Example:
+  scrape /media/$USER/Crucial1T/roms/Switch -p switch -l 'eden -f -g "{file.path}"'
+
+Options:
+  -p, --platform   Skyscraper platform, e.g. switch, psx, gba, snes
+  -l, --launcher   Pegasus launch command and emulator options
+  -s, --source     Scraper source, default: screenscraper
+  -n, --name       Pegasus collection name, default: platform name
+  -e, --extensions Comma-separated extensions, e.g. xci,nsp,nro
+  -h, --help       Show help
+  -u, --user       ScreenScraper credentials, format: username:password
+
+Notes:
+  This generates Pegasus metadata using Skyscraper.
+  The launcher is patched into metadata.pegasus.txt.
+EOF
+}
+
+ROMDIR=""
+PLATFORM=""
+LAUNCHER=""
+SOURCE="screenscraper"
+COLLECTION_NAME=""
+EXTENSIONS=""
+CREDS=""
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing command: $1"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--platform)
+      PLATFORM="${2:-}"
+      shift 2
+      ;;
+    -l|--launcher)
+      LAUNCHER="${2:-}"
+      shift 2
+      ;;
+    -s|--source)
+      SOURCE="${2:-}"
+      shift 2
+      ;;
+    -n|--name)
+      COLLECTION_NAME="${2:-}"
+      shift 2
+      ;;
+    -e|--extensions)
+      EXTENSIONS="${2:-}"
+      shift 2
+      ;;
+    -u|--user)
+      CREDS="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      die "Unknown option: $1"
+      ;;
+    *)
+      if [[ -z "$ROMDIR" ]]; then
+        ROMDIR="$1"
+      else
+        die "Unexpected argument: $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+[[ -n "$ROMDIR" ]] || die "Missing <romdir>"
+[[ -n "$PLATFORM" ]] || die "Missing -p <platform>"
+[[ -n "$LAUNCHER" ]] || die "Missing -l <launcher>"
+[[ -d "$ROMDIR" ]] || die "ROM directory does not exist: $ROMDIR"
+
+need_cmd Skyscraper
+
+ROMDIR="$(realpath "$ROMDIR")"
+COLLECTION_NAME="${COLLECTION_NAME:-$PLATFORM}"
+
+echo "ROM directory: $ROMDIR"
+echo "Platform:      $PLATFORM"
+echo "Source:        $SOURCE"
+echo "Launcher:      $LAUNCHER"
+echo
+
+echo "Scraping into Skyscraper cache..."
+if [[ -n "$CREDS" ]]; then
+  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" -u "$CREDS"
+else
+  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" 
+fi
+
+echo
+echo "Generating Pegasus metadata..."
+Skyscraper -p "$PLATFORM" -f pegasus -i "$ROMDIR" -g "$ROMDIR" -o "$ROMDIR/media"
+
+METADATA="$ROMDIR/metadata.pegasus.txt"
+[[ -f "$METADATA" ]] || die "Could not find generated Pegasus metadata: $METADATA"
+
+echo
+echo "Patching Pegasus metadata..."
+
+cp "$METADATA" "$METADATA.bak"
+
+python3 - "$METADATA" "$COLLECTION_NAME" "$PLATFORM" "$LAUNCHER" "$EXTENSIONS" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+collection_name = sys.argv[2]
+platform = sys.argv[3]
+launcher = sys.argv[4]
+extensions = sys.argv[5]
+
+text = path.read_text(encoding="utf-8", errors="replace")
+lines = text.splitlines()
+
+def replace_or_insert_field(lines, field, value, insert_after_fields=()):
+    prefix = f"{field}:"
+    for i, line in enumerate(lines):
+        if line.startswith(prefix):
+            lines[i] = f"{field}: {value}"
+            return lines
+
+    insert_at = 0
+    for i, line in enumerate(lines):
+        if any(line.startswith(f"{f}:") for f in insert_after_fields):
+            insert_at = i + 1
+
+    lines.insert(insert_at, f"{field}: {value}")
+    return lines
+
+lines = replace_or_insert_field(lines, "collection", collection_name)
+lines = replace_or_insert_field(lines, "shortname", platform, ("collection",))
+lines = replace_or_insert_field(lines, "launch", launcher, ("collection", "shortname", "extensions"))
+
+if extensions:
+    ext_value = ", ".join(e.strip().lstrip(".") for e in extensions.split(",") if e.strip())
+    lines = replace_or_insert_field(lines, "extensions", ext_value, ("collection", "shortname"))
+
+path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+
+echo "Done."
+echo "Metadata: $METADATA"
+echo "Backup:   $METADATA.bak"
