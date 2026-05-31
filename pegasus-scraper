@@ -17,6 +17,7 @@ Options:
   -e, --extensions Comma-separated extensions, e.g. xci,nsp,nro
   -h, --help       Show help
   -u, --user       ScreenScraper credentials, format: username:password
+  -a, --age-default  Default age rating if missing. Use empty string to disable, default: Unrated
 
 Notes:
   This generates Pegasus metadata using Skyscraper.
@@ -24,13 +25,14 @@ Notes:
 EOF
 }
 
-ROMDIR=""
-PLATFORM=""
-LAUNCHER=""
-SOURCE="screenscraper"
+AGE_DEFAULT=""
 COLLECTION_NAME=""
-EXTENSIONS=""
 CREDS=""
+EXTENSIONS=""
+LAUNCHER=""
+PLATFORM=""
+ROMDIR=""
+SOURCE="screenscraper"
 
 die() {
   echo "Error: $*" >&2
@@ -71,6 +73,10 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
+    -a|--age-default)
+      AGE_DEFAULT="${2:-}"
+      shift 2
+      ;;
     -*)
       die "Unknown option: $1"
       ;;
@@ -103,14 +109,18 @@ echo
 
 echo "Scraping into Skyscraper cache..."
 if [[ -n "$CREDS" ]]; then
-  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" -u "$CREDS"
+  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" -u "$CREDS" -e "$LAUNCHER"
+
 else
-  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" 
+  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" -e "$LAUNCHER" 
 fi
+
+# fallback for games missing from screenscraper
+# Skyscraper -p "$PLATFORM"  -s screenscraper  --searchstem-all -i "$ROMDIR"
 
 echo
 echo "Generating Pegasus metadata..."
-Skyscraper -p "$PLATFORM" -f pegasus -i "$ROMDIR" -g "$ROMDIR" -o "$ROMDIR/media"
+Skyscraper -p "$PLATFORM" -f pegasus -i "$ROMDIR" -g "$ROMDIR" -o "$ROMDIR/media" -e "$LAUNCHER"
 
 METADATA="$ROMDIR/metadata.pegasus.txt"
 [[ -f "$METADATA" ]] || die "Could not find generated Pegasus metadata: $METADATA"
@@ -120,8 +130,11 @@ echo "Patching Pegasus metadata..."
 
 cp "$METADATA" "$METADATA.bak"
 
-python3 - "$METADATA" "$COLLECTION_NAME" "$PLATFORM" "$LAUNCHER" "$EXTENSIONS" <<'PY'
+python3 - "$METADATA" "$COLLECTION_NAME" "$PLATFORM" "$LAUNCHER" "$EXTENSIONS" "$AGE_DEFAULT" "$ROMDIR" <<'PY'
+import hashlib
+import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 path = Path(sys.argv[1])
@@ -129,9 +142,86 @@ collection_name = sys.argv[2]
 platform = sys.argv[3]
 launcher = sys.argv[4]
 extensions = sys.argv[5]
+age_default = sys.argv[6]
+romdir = Path(sys.argv[7])
 
 text = path.read_text(encoding="utf-8", errors="replace")
 lines = text.splitlines()
+
+def strip_accents(value):
+    import unicodedata
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", str(value or ""))
+        if not unicodedata.combining(ch)
+    )
+
+
+def clean_for_article_raw(title):
+    s = strip_accents(title)
+    s = (
+        s.replace("™", "")
+         .replace("®", "")
+         .replace("꞉", ":")
+         .replace("’", "'")
+         .replace("“", '"')
+         .replace("”", '"')
+    )
+
+    # Remove title IDs, regions, versions, etc.
+    s = re.sub(r"\([^)]*\)|\[[^]]*\]", " ", s)
+
+    # Remove common ROM-site/source junk.
+    s = re.sub(
+        r"\b(ROMSLAB(?:\.COM)?|switchrom\.io|eShop|USA|US|EUR|EU|JP|JPN|v\d+)\b",
+        " ",
+        s,
+        flags=re.I,
+    )
+
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def norm(value):
+    value = clean_for_article_raw(value).casefold()
+    value = re.sub(r"\.[a-z0-9]{2,5}$", "", value)
+    value = re.sub(r"[_\-.]+", " ", value)
+    value = re.sub(r"\s*:\s*", " : ", value)
+    value = re.sub(r"[^a-z0-9:+&' ]+", " ", value)
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+def title_variants(title):
+    raw = clean_for_article_raw(title)
+    candidates = {raw}
+
+    # Handles: "Karate Kid: Street Rumble, The"
+    m = re.match(r"(.+?),\s*(the|a|an)\s*$", raw, flags=re.I)
+    if m:
+        main, article = m.groups()
+        candidates.add(main)
+        candidates.add(f"{article} {main}")
+
+    # Handles already-normal titles: "The Rogue Prince of Persia"
+    m = re.match(r"^(the|a|an)\s+(.+)$", raw, flags=re.I)
+    if m:
+        article, rest = m.groups()
+        candidates.add(rest)
+        candidates.add(f"{rest}, {article}")
+
+    return {norm(c) for c in candidates if norm(c)}
+    
+def fmt_age(age):
+    age = str(age or "").strip()
+    if age.isdigit():
+        return f"{age}+"
+    return age
+
+def sha1_file(file_path):
+    h = hashlib.sha1()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 def replace_or_insert_field(lines, field, value, insert_after_fields=()):
     prefix = f"{field}:"
@@ -148,6 +238,192 @@ def replace_or_insert_field(lines, field, value, insert_after_fields=()):
     lines.insert(insert_at, f"{field}: {value}")
     return lines
 
+def add_lookup(lookup, key, age):
+    key = norm(key)
+    age = fmt_age(age)
+    if key and age:
+        lookup[key] = age
+
+def load_cached_ages(platform):
+    cache_db = Path.home() / ".skyscraper" / "cache" / platform / "db.xml"
+
+    lookups = {
+        "title": {},
+        "file": {},
+        "stem": {},
+        "checksum": {},
+    }
+
+    if not cache_db.exists():
+        return lookups
+
+    root = ET.parse(cache_db).getroot()
+    by_id = {}
+
+    for res in root.iter("resource"):
+        rid = res.attrib.get("id") or res.attrib.get("sha1")
+        rtype = res.attrib.get("type")
+        value = (res.text or "").strip()
+
+        if not rid or not rtype or not value:
+            continue
+
+        by_id.setdefault(rid, {})
+        by_id[rid][rtype] = value
+
+    filename_types = {
+        "filename",
+        "file",
+        "filepath",
+        "path",
+        "rom",
+        "romfile",
+        "romfilename",
+        "romname",
+        "searchname",
+        "query",
+    }
+
+    title_to_age = {}
+
+    for rid, data in by_id.items():
+        title = data.get("title")
+        age = data.get("ages")
+
+        if not title or not age:
+            continue
+
+        age = fmt_age(age)
+
+        for variant in title_variants(title):
+            title_to_age[variant] = age
+
+        # The resource id often behaves like a checksum/cache id.
+        lookups["checksum"][rid.casefold()] = age
+
+        title = data.get("title")
+        if title:
+            add_lookup(lookups["title"], title, age)
+            add_lookup(lookups["stem"], title, age)
+
+        for key, value in data.items():
+            if key in filename_types:
+                value_path = Path(value)
+                add_lookup(lookups["file"], value, age)
+                add_lookup(lookups["file"], value_path.name, age)
+                add_lookup(lookups["stem"], value_path.stem, age)
+
+    return lookups
+
+def parse_game_block(block):
+    title = ""
+    files = []
+
+    for line in block:
+        if line.startswith("game:"):
+            title = line.split(":", 1)[1].strip()
+        elif line.startswith("file:"):
+            files.append(line.split(":", 1)[1].strip())
+        elif line.startswith("files:"):
+            value = line.split(":", 1)[1].strip()
+            if value:
+                files.append(value)
+
+    return title, files
+
+def resolve_file(file_value):
+    file_value = file_value.strip().strip('"')
+    candidate = Path(file_value)
+
+    if candidate.is_absolute() and candidate.exists():
+        return candidate
+
+    candidate = romdir / file_value
+    if candidate.exists():
+        return candidate
+
+    candidate = romdir / Path(file_value).name
+    if candidate.exists():
+        return candidate
+
+    return None
+
+def find_age_for_game(title, files, lookups):
+    for variant in title_variants(title):
+        age = lookups["title"].get(variant)
+        if age:
+            return age
+
+    return ""
+
+
+def add_cached_age_ratings(lines, platform, default_age=""):
+    lookups = load_cached_ages(platform)
+
+    output = []
+    current_game = []
+    in_game = False
+    added = 0
+    missing = 0
+
+    def flush_game(block):
+        nonlocal added, missing
+
+        if not block:
+            return []
+
+        has_age = any(
+            line.startswith("x-age-rating:")
+            or line.startswith("x-age:")
+            or line.startswith("age:")
+            for line in block
+        )
+
+        if has_age:
+            return block
+
+        title, files = parse_game_block(block)
+        age = find_age_for_game(title, files, lookups)
+
+        if not age:
+            age = default_age.strip()
+
+        if not age:
+            missing += 1
+            return block
+
+        result = []
+        inserted = False
+
+        for line in block:
+            result.append(line)
+            if not inserted and line.startswith("game:"):
+                result.append(f"x-age-rating: {age}")
+                inserted = True
+                added += 1
+
+        return result
+
+    for line in lines:
+        if line.startswith("game:"):
+            if in_game:
+                output.extend(flush_game(current_game))
+                current_game = []
+            in_game = True
+            current_game.append(line)
+        elif in_game:
+            current_game.append(line)
+        else:
+            output.append(line)
+
+    if in_game:
+        output.extend(flush_game(current_game))
+
+    print(f"Age ratings added: {added}")
+    print(f"Games still missing age ratings: {missing}")
+
+    return output
+
 lines = replace_or_insert_field(lines, "collection", collection_name)
 lines = replace_or_insert_field(lines, "shortname", platform, ("collection",))
 lines = replace_or_insert_field(lines, "launch", launcher, ("collection", "shortname", "extensions"))
@@ -155,6 +431,8 @@ lines = replace_or_insert_field(lines, "launch", launcher, ("collection", "short
 if extensions:
     ext_value = ", ".join(e.strip().lstrip(".") for e in extensions.split(",") if e.strip())
     lines = replace_or_insert_field(lines, "extensions", ext_value, ("collection", "shortname"))
+
+lines = add_cached_age_ratings(lines, platform, age_default)
 
 path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
