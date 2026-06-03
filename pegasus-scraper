@@ -433,7 +433,7 @@ def add_cached_age_ratings(lines, platform, default_age=""):
 
     return output
 
-def add_screen_from_existing_asset(lines, source_asset="texture"):
+def add_asset_from_existing(lines, target_asset, source_asset, source_filter=None):
     output = []
     current_game = []
     in_game = False
@@ -441,7 +441,7 @@ def add_screen_from_existing_asset(lines, source_asset="texture"):
     missing = 0
 
     source_prefix = f"assets.{source_asset}:"
-    target_prefix = "assets.screen:"
+    target_prefix = f"assets.{target_asset}:"
 
     def flush_game(block):
         nonlocal added, missing
@@ -452,14 +452,17 @@ def add_screen_from_existing_asset(lines, source_asset="texture"):
         if any(line.startswith(target_prefix) for line in block):
             return block
 
-        screen_value = ""
+        source_value = ""
 
         for line in block:
             if line.startswith(source_prefix):
-                screen_value = line.split(":", 1)[1].strip()
+                value = line.split(":", 1)[1].strip()
+                if source_filter and not source_filter(value):
+                    continue
+                source_value = value
                 break
 
-        if not screen_value:
+        if not source_value:
             missing += 1
             return block
 
@@ -469,9 +472,11 @@ def add_screen_from_existing_asset(lines, source_asset="texture"):
         for line in block:
             result.append(line)
             if not inserted and line.startswith(source_prefix):
-                result.append(f"assets.screen: {screen_value}")
-                inserted = True
-                added += 1
+                value = line.split(":", 1)[1].strip()
+                if value == source_value:
+                    result.append(f"assets.{target_asset}: {source_value}")
+                    inserted = True
+                    added += 1
 
         return result
 
@@ -490,12 +495,21 @@ def add_screen_from_existing_asset(lines, source_asset="texture"):
     if in_game:
         output.extend(flush_game(current_game))
 
-    print(f"Screen assets added from assets.{source_asset}: {added}")
-    print(f"Games missing assets.{source_asset}: {missing}")
+    print(f"assets.{target_asset} added from assets.{source_asset}: {added}")
+    print(f"Games missing assets.{source_asset} for assets.{target_asset}: {missing}")
 
     return output
 
-lines = add_screen_from_existing_asset(lines, "texture")
+
+def is_textures_media_path(path):
+    return "/textures/" in path.replace("\\", "/").casefold()
+
+# lines = add_asset_from_existing(
+#     lines,
+#     "texture",
+#     "cartridge",
+#     source_filter=is_textures_media_path,
+# )
 lines = replace_or_insert_field(lines, "collection", collection_name)
 lines = replace_or_insert_field(lines, "shortname", platform, ("collection",))
 lines = replace_or_insert_field(lines, "launch", launcher, ("collection", "shortname", "extensions"))
