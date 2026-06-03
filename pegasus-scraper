@@ -10,14 +10,15 @@ Example:
   scrape /media/$USER/Crucial1T/roms/Switch -p switch -l 'eden -f -g "{file.path}"'
 
 Options:
-  -p, --platform   Skyscraper platform, e.g. switch, psx, gba, snes
-  -l, --launcher   Pegasus launch command and emulator options
-  -s, --source     Scraper source, default: screenscraper
-  -n, --name       Pegasus collection name, default: platform name
-  -e, --extensions Comma-separated extensions, e.g. xci,nsp,nro
-  -h, --help       Show help
-  -u, --user       ScreenScraper credentials, format: username:password
+  -p, --platform     Skyscraper platform, e.g. switch, psx, gba, snes
+  -l, --launcher     Pegasus launch command and emulator options
+  -s, --source       Scraper source, default: screenscraper
+  -n, --name         Pegasus collection name, default: platform name
+  -e, --extensions   Comma-separated extensions, e.g. xci,nsp,nro
+  -h, --help         Show help
+  -u, --user         ScreenScraper credentials, format: username:password
   -a, --age-default  Default age rating if missing. Use empty string to disable, default: Unrated
+  -r, --refresh      Refresh the cache before scraping
 
 Notes:
   This generates Pegasus metadata using Skyscraper.
@@ -31,6 +32,7 @@ CREDS=""
 EXTENSIONS=""
 LAUNCHER=""
 PLATFORM=""
+REFRESH=0
 ROMDIR=""
 SOURCE="screenscraper"
 
@@ -77,6 +79,10 @@ while [[ $# -gt 0 ]]; do
       AGE_DEFAULT="${2:-}"
       shift 2
       ;;
+    -r|--refresh)
+      REFRESH=1
+      shift
+      ;;
     -*)
       die "Unknown option: $1"
       ;;
@@ -105,14 +111,17 @@ echo "ROM directory: $ROMDIR"
 echo "Platform:      $PLATFORM"
 echo "Source:        $SOURCE"
 echo "Launcher:      $LAUNCHER"
+echo "Refresh cache: $([[ "$REFRESH" -eq 1 ]] && echo yes || echo no)"
 echo
+
+SCRAPE_ARGS=(-p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" -e "$LAUNCHER" --flags unattend)
+[[ "$REFRESH" -eq 1 ]] && SCRAPE_ARGS+=(--refresh)
 
 echo "Scraping into Skyscraper cache..."
 if [[ -n "$CREDS" ]]; then
-  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" -u "$CREDS" -e "$LAUNCHER"
-
+  Skyscraper "${SCRAPE_ARGS[@]}" -u "$CREDS"
 else
-  Skyscraper -p "$PLATFORM" -s "$SOURCE" -f pegasus -i "$ROMDIR" -e "$LAUNCHER" 
+  Skyscraper "${SCRAPE_ARGS[@]}"
 fi
 
 # fallback for games missing from screenscraper
@@ -120,7 +129,7 @@ fi
 
 echo
 echo "Generating Pegasus metadata..."
-Skyscraper -p "$PLATFORM" -f pegasus -i "$ROMDIR" -g "$ROMDIR" -o "$ROMDIR/media" -e "$LAUNCHER"
+Skyscraper -p "$PLATFORM" -f pegasus -i "$ROMDIR" -g "$ROMDIR" -o "$ROMDIR/media" -e "$LAUNCHER"  --flags unattend
 
 METADATA="$ROMDIR/metadata.pegasus.txt"
 [[ -f "$METADATA" ]] || die "Could not find generated Pegasus metadata: $METADATA"
@@ -424,6 +433,69 @@ def add_cached_age_ratings(lines, platform, default_age=""):
 
     return output
 
+def add_screen_from_existing_asset(lines, source_asset="texture"):
+    output = []
+    current_game = []
+    in_game = False
+    added = 0
+    missing = 0
+
+    source_prefix = f"assets.{source_asset}:"
+    target_prefix = "assets.screen:"
+
+    def flush_game(block):
+        nonlocal added, missing
+
+        if not block:
+            return []
+
+        if any(line.startswith(target_prefix) for line in block):
+            return block
+
+        screen_value = ""
+
+        for line in block:
+            if line.startswith(source_prefix):
+                screen_value = line.split(":", 1)[1].strip()
+                break
+
+        if not screen_value:
+            missing += 1
+            return block
+
+        result = []
+        inserted = False
+
+        for line in block:
+            result.append(line)
+            if not inserted and line.startswith(source_prefix):
+                result.append(f"assets.screen: {screen_value}")
+                inserted = True
+                added += 1
+
+        return result
+
+    for line in lines:
+        if line.startswith("game:"):
+            if in_game:
+                output.extend(flush_game(current_game))
+                current_game = []
+            in_game = True
+            current_game.append(line)
+        elif in_game:
+            current_game.append(line)
+        else:
+            output.append(line)
+
+    if in_game:
+        output.extend(flush_game(current_game))
+
+    print(f"Screen assets added from assets.{source_asset}: {added}")
+    print(f"Games missing assets.{source_asset}: {missing}")
+
+    return output
+
+lines = add_screen_from_existing_asset(lines, "texture")
 lines = replace_or_insert_field(lines, "collection", collection_name)
 lines = replace_or_insert_field(lines, "shortname", platform, ("collection",))
 lines = replace_or_insert_field(lines, "launch", launcher, ("collection", "shortname", "extensions"))
